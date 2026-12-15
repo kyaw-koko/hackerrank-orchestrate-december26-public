@@ -128,7 +128,8 @@ Post-competition, the LLM transport layer was refactored into [`code/llm_client.
 ### 1. Setup Environment
 
 ```bash
-git clone <your-repo-url>
+git clone git clone https://github.com/kyaw-koko/hackerrank-orchestrate-december26-public.git
+cd hackerrank-orchestrate-december26-public
 cd hackerrank-orchestrate-december26
 
 python -m venv .venv
