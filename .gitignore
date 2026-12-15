@@ -1,0 +1,21 @@
+# Environment & Python artifacts
+.env
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Archives, logs & runtime outputs
+*.zip
+*.log
+log.txt
+agent-trace/
+output.csv
+code/traces/
+code/cache/
+checkpoints/
+
+# Private/external datasets (public demo uses examples/)
+dataset/

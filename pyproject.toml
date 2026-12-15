@@ -1,0 +1,9 @@
+[project]
+name = "campaign-allocation-agent"
+version = "1.0.0"
+description = "Evidence-grounded marketing budget allocation AI agent with deterministic guardrails and 429 multi-model fallback."
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
