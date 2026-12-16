@@ -58,3 +58,14 @@ Every LLM JSON candidate passes through `validate_and_repair_output` (with up to
   - Decision metric status & value accuracy: **`32.2% -> 100.0%`**
   - Evidence citation recall: **`15.1% -> 96.5%`**
 - **500-Request Evaluation Audit**: **`500 / 500 PASS (100.0%)`** across Evidence, Reasoning, and Decision (`code/evaluation/evaluation.md`), averaging `~1.01` synthesis calls/request (`3,582,568` tokens, `~$0.47` est. USD) + `88` cached media assets (`286,284` tokens, `~$0.035` est. USD).
+
+---
+
+## 6. Post-Competition v2 Hardening (Addressing Official Judge Review)
+
+To close every gap flagged in the official HackerRank Orchestrate review (`69.0/100`, Code Zip `19.5/30`), v2 adds four production hardening guarantees:
+
+1. **Pre-Cap Aggregation & Exact Secondary SLA Gate (`code/metrics_and_guardrails.py`)**: `validate_and_repair_output` aggregates repeated entries by `(scope_id, ad_variant_id)` and `scope_id` prior to per-pair `effective_max_spend_usd` and shared `scope.max_spend_usd` clamping, and evaluates `secondary_limit_pct` using exact `Fraction` ratios with strict `meets_secondary_limit is True` enforcement.
+2. **Authoritative Snapshot & Approval Resolution (`code/data_tools.py`)**: `_resolve_report_snapshots` and `_resolve_authoritative_ad_limits` supersede provisional/older snapshots and unsigned/superseded approvals before downstream metric calculation or prompting.
+3. **Structured Output Interface & Crash-Proof Per-Case Fallback (`code/llm_client.py`, `code/agent.py`)**: Enforces `response_mime_type="application/json"` + `response_schema=CampaignPlanRow` at the Gemini API layer, executes JSON parsing and nested Pydantic validation inside the repair loop, and guarantees a schema-valid zero-spend fallback (`allocations_json: []`, `unallocated_budget_usd: budget_usd`) on unrecoverable responses.
+4. **Decoupled Evaluation & Citation Support Auditing (`code/evaluation/main.py`)**: Audits predictions independently of `code.metrics_and_guardrails`, scores missing/empty rows explicitly as failures, and verifies engagement comparability and preserved approved attributes across cited `evidence_refs_json`.

@@ -69,51 +69,146 @@ def load_campaign_brief(campaign_id: str) -> str:
     return entry[1]
 
 
-def _split_outcome_reports(
-    rows: list[dict[str, Any]], as_of: str
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Split outcome_reports into (settled, pending, excluded_future) using as_of."""
-    settled: list[dict[str, Any]] = []
-    pending: list[dict[str, Any]] = []
+def _resolve_report_snapshots(
+    rows: list[dict[str, Any]],
+    as_of: str,
+    key_fields: tuple[str, ...],
+    is_settled_fn: Any,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Resolve report snapshots into (settled, pending, excluded_future, superseded) as of cutoff.
+
+    When multiple snapshots exist for the same logical key by as_of, an authoritative
+    settled report supersedes earlier provisional/pending or older settled snapshots.
+    """
     excluded_future: list[dict[str, Any]] = []
+    by_key: dict[tuple[str, ...], list[dict[str, Any]]] = {}
 
     for row in rows:
         reported_on = row.get("reported_on")
-        settles_on = row.get("settles_on")
-        count = row.get("count")
         if reported_on is None or reported_on > as_of:
             excluded_future.append(row)
-        elif (settles_on is None or settles_on <= as_of) and count is not None:
-            settled.append(row)
+            continue
+        key = tuple(str(row.get(f) or "") for f in key_fields)
+        by_key.setdefault(key, []).append(row)
+
+    settled: list[dict[str, Any]] = []
+    pending: list[dict[str, Any]] = []
+    superseded: list[dict[str, Any]] = []
+
+    def _recency_key(r: dict[str, Any]) -> tuple[str, str, str]:
+        return (
+            str(r.get("reported_on") or ""),
+            str(r.get("settles_on") or ""),
+            str(r.get("report_id") or ""),
+        )
+
+    for group in by_key.values():
+        settled_candidates = [r for r in group if is_settled_fn(r)]
+        if settled_candidates:
+            authoritative = max(settled_candidates, key=_recency_key)
+            settled.append(authoritative)
+            for r in group:
+                if r is not authoritative:
+                    superseded.append(r)
         else:
-            pending.append(row)
+            authoritative_pending = max(group, key=_recency_key)
+            pending.append(authoritative_pending)
+            for r in group:
+                if r is not authoritative_pending:
+                    superseded.append(r)
+
+    return settled, pending, excluded_future, superseded
+
+
+def _split_outcome_reports(
+    rows: list[dict[str, Any]], as_of: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split outcome_reports into (settled, pending, excluded_future), replacing superseded snapshots."""
+    settled, pending, excluded_future, _ = _resolve_report_snapshots(
+        rows=rows,
+        as_of=as_of,
+        key_fields=("delivery_id", "event", "stage"),
+        is_settled_fn=lambda r: (
+            (r.get("settles_on") is None or r.get("settles_on") <= as_of)
+            and r.get("count") is not None
+        ),
+    )
     return settled, pending, excluded_future
 
 
 def _split_secondary_reports(
     rows: list[dict[str, Any]], as_of: str
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Split secondary_reports into (settled, pending, excluded_future) using as_of."""
-    settled: list[dict[str, Any]] = []
-    pending: list[dict[str, Any]] = []
-    excluded_future: list[dict[str, Any]] = []
-
-    for row in rows:
-        reported_on = row.get("reported_on")
-        settles_on = row.get("settles_on")
-        num = row.get("numerator")
-        den = row.get("denominator")
-        if reported_on is None or reported_on > as_of:
-            excluded_future.append(row)
-        elif (
-            (settles_on is None or settles_on <= as_of)
-            and num is not None
-            and den is not None
-        ):
-            settled.append(row)
-        else:
-            pending.append(row)
+    """Split secondary_reports into (settled, pending, excluded_future), replacing superseded snapshots."""
+    settled, pending, excluded_future, _ = _resolve_report_snapshots(
+        rows=rows,
+        as_of=as_of,
+        key_fields=("delivery_id", "metric", "window_days"),
+        is_settled_fn=lambda r: (
+            (r.get("settles_on") is None or r.get("settles_on") <= as_of)
+            and r.get("numerator") is not None
+            and r.get("denominator") is not None
+        ),
+    )
     return settled, pending, excluded_future
+
+
+def _is_signed_active_approval(lim: dict[str, Any], as_of: str) -> bool:
+    """Return True if an ad_limit approval is effective by as_of and not unsigned/revoked."""
+    rep = lim.get("reported_on")
+    eff = lim.get("effective_on")
+    if rep is None or eff is None or rep > as_of or eff > as_of:
+        return False
+    if lim.get("signed") is not None and int(lim["signed"]) == 0:
+        return False
+    for status_field in ("approval_status", "status"):
+        val = str(lim.get(status_field) or "").strip().lower()
+        if val in {"pending", "unsigned", "revoked", "rejected", "draft"}:
+            return False
+    return True
+
+
+def _resolve_authoritative_ad_limits(
+    rows: list[dict[str, Any]], as_of: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Resolve signed placement approvals into (active, excluded_future_or_unsigned, superseded)."""
+    eligible_rows: list[dict[str, Any]] = []
+    excluded_rows: list[dict[str, Any]] = []
+    for lim in rows:
+        if _is_signed_active_approval(lim, as_of):
+            eligible_rows.append(lim)
+        else:
+            excluded_rows.append(lim)
+
+    by_pair: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for lim in eligible_rows:
+        key = (str(lim.get("scope_id") or ""), str(lim.get("ad_id") or ""))
+        by_pair.setdefault(key, []).append(lim)
+
+    active: list[dict[str, Any]] = []
+    superseded: list[dict[str, Any]] = []
+    for group in by_pair.values():
+        winner = max(
+            group,
+            key=lambda r: (
+                str(r.get("effective_on") or ""),
+                str(r.get("reported_on") or ""),
+                str(r.get("limit_id") or ""),
+            ),
+        )
+        active.append(winner)
+        for r in group:
+            if r is not winner:
+                superseded.append(r)
+
+    active.sort(
+        key=lambda r: (
+            str(r.get("scope_id") or ""),
+            str(r.get("ad_id") or ""),
+            str(r.get("limit_id") or ""),
+        )
+    )
+    return active, excluded_rows, superseded
 
 
 def load_case_context(request_row: dict[str, Any]) -> dict[str, Any]:
@@ -179,9 +274,10 @@ def load_case_context(request_row: dict[str, Any]) -> dict[str, Any]:
     campaign_ads = [a for a in all_ads if a.get("ad_source") == "campaign"]
     peer_ads = [a for a in all_ads if a.get("ad_source") == "peer"]
 
-    # 4. Ad limits for case scopes
+    # 4. Signed placement approvals / ad_limits for case scopes
     active_ad_limits: list[dict[str, Any]] = []
     excluded_ad_limits: list[dict[str, Any]] = []
+    superseded_ad_limits: list[dict[str, Any]] = []
     if scope_ids:
         ph = _in_placeholders(scope_ids)
         raw_limits = _fetch_all(
@@ -189,22 +285,20 @@ def load_case_context(request_row: dict[str, Any]) -> dict[str, Any]:
             f"SELECT * FROM ad_limits WHERE scope_id IN ({ph}) ORDER BY effective_on, reported_on, limit_id",
             tuple(scope_ids),
         )
-        for lim in raw_limits:
-            rep = lim.get("reported_on")
-            eff = lim.get("effective_on")
-            if rep is not None and eff is not None and rep <= as_of and eff <= as_of:
-                active_ad_limits.append(lim)
-            else:
-                excluded_ad_limits.append(lim)
+        active_ad_limits, excluded_ad_limits, superseded_ad_limits = _resolve_authoritative_ad_limits(
+            raw_limits, as_of
+        )
 
     # 5 & 6. Outcome & secondary reports for case deliveries
     settled_outcomes: list[dict[str, Any]] = []
     pending_outcomes: list[dict[str, Any]] = []
     excluded_outcomes: list[dict[str, Any]] = []
+    superseded_outcomes: list[dict[str, Any]] = []
 
     settled_secondary: list[dict[str, Any]] = []
     pending_secondary: list[dict[str, Any]] = []
     excluded_secondary: list[dict[str, Any]] = []
+    superseded_secondary: list[dict[str, Any]] = []
 
     # 7 & 8. A/B tests and video segment metrics
     ab_tests: list[dict[str, Any]] = []
@@ -219,8 +313,14 @@ def load_case_context(request_row: dict[str, Any]) -> dict[str, Any]:
             f"SELECT * FROM outcome_reports WHERE delivery_id IN ({dph}) ORDER BY reported_on, report_id",
             tuple(delivery_ids),
         )
-        settled_outcomes, pending_outcomes, excluded_outcomes = _split_outcome_reports(
-            raw_outcomes, as_of
+        settled_outcomes, pending_outcomes, excluded_outcomes, superseded_outcomes = _resolve_report_snapshots(
+            rows=raw_outcomes,
+            as_of=as_of,
+            key_fields=("delivery_id", "event", "stage"),
+            is_settled_fn=lambda r: (
+                (r.get("settles_on") is None or r.get("settles_on") <= as_of)
+                and r.get("count") is not None
+            ),
         )
 
         raw_secondary = _fetch_all(
@@ -228,8 +328,15 @@ def load_case_context(request_row: dict[str, Any]) -> dict[str, Any]:
             f"SELECT * FROM secondary_reports WHERE delivery_id IN ({dph}) ORDER BY reported_on, report_id",
             tuple(delivery_ids),
         )
-        settled_secondary, pending_secondary, excluded_secondary = _split_secondary_reports(
-            raw_secondary, as_of
+        settled_secondary, pending_secondary, excluded_secondary, superseded_secondary = _resolve_report_snapshots(
+            rows=raw_secondary,
+            as_of=as_of,
+            key_fields=("delivery_id", "metric", "window_days"),
+            is_settled_fn=lambda r: (
+                (r.get("settles_on") is None or r.get("settles_on") <= as_of)
+                and r.get("numerator") is not None
+                and r.get("denominator") is not None
+            ),
         )
 
         comp_rows = _fetch_all(
@@ -357,5 +464,10 @@ def load_case_context(request_row: dict[str, Any]) -> dict[str, Any]:
             "secondary_reports": excluded_secondary,
             "ab_tests": excluded_ab_tests,
             "video_segment_metrics": excluded_video_segments,
+        },
+        "superseded_records": {
+            "ad_limits": superseded_ad_limits,
+            "outcome_reports": superseded_outcomes,
+            "secondary_reports": superseded_secondary,
         },
     }

@@ -24,6 +24,30 @@ class LLMResponse:
     input_tokens: int
     output_tokens: int
     fallback_events: list[dict[str, str]] = field(default_factory=list)
+    raw_text: str = ""
+    parse_error: Optional[str] = None
+
+
+class MalformedLLMOutputError(ValueError):
+    """Raised when an LLM response cannot be parsed as a valid JSON object."""
+
+    def __init__(
+        self,
+        message: str,
+        raw_text: str = "",
+        provider: str = "",
+        model: str = "",
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        fallback_events: Optional[list[dict[str, str]]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.raw_text = raw_text
+        self.provider = provider
+        self.model = model
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+        self.fallback_events = fallback_events or []
 
 
 def is_quota_or_rate_limit_error(exc: Exception) -> bool:
@@ -72,7 +96,7 @@ def _call_openai_compatible_fallback(
     model: str,
     system_instruction: Optional[str],
     contents: Any,
-) -> tuple[dict[str, Any], int, int]:
+) -> tuple[str, int, int]:
     """Invoke an OpenAI-compatible /chat/completions endpoint as a secondary fallback."""
     if not isinstance(contents, str):
         # Collapse multimodal list prompts to text parts when falling back to text-only endpoint
@@ -104,7 +128,25 @@ def _call_openai_compatible_fallback(
     usage = body.get("usage") or {}
     in_tok = int(usage.get("prompt_tokens") or 0)
     out_tok = int(usage.get("completion_tokens") or 0)
-    return parse_json_response(text), in_tok, out_tok
+    return text or "", in_tok, out_tok
+
+
+def _extract_raw_text_and_parse(
+    response: Any,
+) -> tuple[str, dict[str, Any]]:
+    """Extract raw response text (or parsed Pydantic model) and parse as JSON object."""
+    raw_text = getattr(response, "text", None)
+    if raw_text is None or not str(raw_text).strip():
+        parsed_attr = getattr(response, "parsed", None)
+        if parsed_attr is not None:
+            if hasattr(parsed_attr, "model_dump"):
+                dumped = parsed_attr.model_dump()
+                return json.dumps(dumped, ensure_ascii=False), dumped
+            if isinstance(parsed_attr, dict):
+                return json.dumps(parsed_attr, ensure_ascii=False), parsed_attr
+        raw_text = "{}"
+    raw_str = str(raw_text)
+    return raw_str, parse_json_response(raw_str)
 
 
 def generate_json_with_fallback(
@@ -117,8 +159,10 @@ def generate_json_with_fallback(
     gemini_client: Optional[Any] = None,
     openai_fallback: Optional[dict[str, str]] = None,
     max_retries: int = config.MAX_RETRIES,
+    response_schema: Optional[Any] = None,
+    allow_invalid_json: bool = False,
 ) -> LLMResponse:
-    """Call Gemini with exponential backoff and automatic 429 fallback across secondary models."""
+    """Call Gemini with structured JSON schema, exponential backoff, and 429 model fallback."""
     candidates: list[str] = [primary_model]
     for fb in (fallback_models if fallback_models is not None else config.GEMINI_FALLBACK_MODELS):
         if fb and fb not in candidates:
@@ -135,6 +179,8 @@ def generate_json_with_fallback(
     last_exc: Optional[Exception] = None
 
     gen_config_kwargs: dict[str, Any] = {"response_mime_type": "application/json"}
+    if response_schema is not None:
+        gen_config_kwargs["response_schema"] = response_schema
     if system_instruction is not None:
         gen_config_kwargs["system_instruction"] = system_instruction
     if temperature is not None:
@@ -160,7 +206,32 @@ def generate_json_with_fallback(
                     output_tokens=out_tok,
                     provider="google-genai",
                 )
-            parsed = parse_json_response(getattr(response, "text", None) or "{}")
+            raw_text = str(getattr(response, "text", None) or "")
+            try:
+                raw_text, parsed = _extract_raw_text_and_parse(response)
+            except Exception as parse_exc:
+                err_msg = f"{type(parse_exc).__name__}: {parse_exc}"
+                if allow_invalid_json:
+                    return LLMResponse(
+                        parsed_json={},
+                        provider="google-genai",
+                        model=model_name,
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                        fallback_events=fallback_events,
+                        raw_text=raw_text,
+                        parse_error=err_msg,
+                    )
+                raise MalformedLLMOutputError(
+                    err_msg,
+                    raw_text=raw_text,
+                    provider="google-genai",
+                    model=model_name,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    fallback_events=fallback_events,
+                ) from parse_exc
+
             return LLMResponse(
                 parsed_json=parsed,
                 provider="google-genai",
@@ -168,7 +239,10 @@ def generate_json_with_fallback(
                 input_tokens=in_tok,
                 output_tokens=out_tok,
                 fallback_events=fallback_events,
+                raw_text=raw_text,
             )
+        except MalformedLLMOutputError:
+            raise
         except Exception as exc:
             last_exc = exc
             if is_quota_or_rate_limit_error(exc):
@@ -194,7 +268,7 @@ def generate_json_with_fallback(
         "model": config.OPENAI_FALLBACK_MODEL,
     }
     if oai_cfg.get("base_url") and oai_cfg.get("api_key") and oai_cfg.get("model"):
-        parsed, in_tok, out_tok = _call_openai_compatible_fallback(
+        raw_text, in_tok, out_tok = _call_openai_compatible_fallback(
             base_url=oai_cfg["base_url"],
             api_key=oai_cfg["api_key"],
             model=oai_cfg["model"],
@@ -208,6 +282,31 @@ def generate_json_with_fallback(
                 output_tokens=out_tok,
                 provider="openai-compatible",
             )
+        try:
+            parsed = parse_json_response(raw_text)
+        except Exception as parse_exc:
+            err_msg = f"{type(parse_exc).__name__}: {parse_exc}"
+            if allow_invalid_json:
+                return LLMResponse(
+                    parsed_json={},
+                    provider="openai-compatible",
+                    model=oai_cfg["model"],
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    fallback_events=fallback_events,
+                    raw_text=raw_text,
+                    parse_error=err_msg,
+                )
+            raise MalformedLLMOutputError(
+                err_msg,
+                raw_text=raw_text,
+                provider="openai-compatible",
+                model=oai_cfg["model"],
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                fallback_events=fallback_events,
+            ) from parse_exc
+
         return LLMResponse(
             parsed_json=parsed,
             provider="openai-compatible",
@@ -215,6 +314,7 @@ def generate_json_with_fallback(
             input_tokens=in_tok,
             output_tokens=out_tok,
             fallback_events=fallback_events,
+            raw_text=raw_text,
         )
 
     if last_exc is not None:

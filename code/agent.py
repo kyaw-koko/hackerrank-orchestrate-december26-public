@@ -25,8 +25,23 @@ from code.schemas import CampaignPlanRow
 from code.utils_retry import UsageTracker
 
 
-def _normalize_candidate_shape(candidate: dict[str, Any], case_id: str) -> dict[str, Any]:
-    """Ensure required top-level keys exist and JSON array fields are parsed lists."""
+def _normalize_candidate_shape(
+    candidate: Any, case_id: str
+) -> tuple[dict[str, Any], list[str]]:
+    """Ensure required top-level keys exist and JSON array fields are safely parsed lists."""
+    errors: list[str] = []
+    if not isinstance(candidate, dict):
+        errors.append(f"Expected JSON object from model, got {type(candidate).__name__}.")
+        return {
+            "case_id": case_id,
+            "allocations_json": [],
+            "decision_metrics_json": [],
+            "creative_recommendations_json": [],
+            "comparisons_json": [],
+            "evidence_refs_json": [],
+            "rationale": "",
+        }, errors
+
     out = dict(candidate)
     out["case_id"] = case_id
     for key in (
@@ -40,10 +55,63 @@ def _normalize_candidate_shape(candidate: dict[str, Any], case_id: str) -> dict[
         if val is None:
             out[key] = []
         elif isinstance(val, str):
-            out[key] = json.loads(val) if val.strip() else []
+            stripped = val.strip()
+            if not stripped:
+                out[key] = []
+            else:
+                try:
+                    parsed_val = json.loads(stripped)
+                    if not isinstance(parsed_val, list):
+                        errors.append(f"{key} JSON string did not decode to a list.")
+                        out[key] = []
+                    else:
+                        out[key] = parsed_val
+                except Exception as exc:
+                    errors.append(f"Malformed JSON in {key}: {exc}")
+                    out[key] = []
+        elif not isinstance(val, list):
+            errors.append(f"Field {key} must be a list, got {type(val).__name__}.")
+            out[key] = []
+
     if out.get("rationale") is None:
         out["rationale"] = ""
-    return out
+    elif not isinstance(out.get("rationale"), str):
+        out["rationale"] = str(out["rationale"])
+    return out, errors
+
+
+def _build_safe_fallback_plan(
+    case_ctx: dict[str, Any],
+    canonical_metrics: list[dict[str, Any]],
+    baseline_refs: list[dict[str, str]],
+    failure_reasons: list[str],
+) -> dict[str, Any]:
+    """Build a deterministic, schema-valid zero-allocation safe fallback plan."""
+    case_id = str(case_ctx["case_id"])
+    budget_usd = round(float(case_ctx["request"]["budget_usd"]), 2)
+    summary_reasons = "; ".join(r.strip() for r in failure_reasons if r and r.strip())[:240]
+    if not summary_reasons:
+        summary_reasons = "Model output failed structured JSON or schema recovery after retries."
+
+    refs = list(baseline_refs) if baseline_refs else [
+        {
+            "source_id": case_id,
+            "detail": f"Safe fallback for {case_id}: budget=${budget_usd:.2f}, as_of={case_ctx.get('as_of')}.",
+        }
+    ]
+    return {
+        "case_id": case_id,
+        "allocations_json": [],
+        "unallocated_budget_usd": budget_usd,
+        "decision_metrics_json": list(canonical_metrics),
+        "creative_recommendations_json": [],
+        "comparisons_json": [],
+        "evidence_refs_json": refs,
+        "rationale": (
+            f"Safe fallback triggered for {case_id}: withheld all new spend "
+            f"(${budget_usd:.2f} left unallocated) after recovery failure ({summary_reasons})."
+        ),
+    }
 
 
 def _merge_canonical_decision_metrics(
@@ -147,6 +215,59 @@ def _write_trace_atomic(trace_path: Path, trace_data: dict[str, Any]) -> None:
     os.replace(tmp_path, trace_path)
 
 
+def _evaluate_llm_candidate(
+    llm_resp: Any,
+    case_id: str,
+    case_ctx: dict[str, Any],
+    det_summary: dict[str, Any],
+    canonical_metrics: list[dict[str, Any]],
+    baseline_refs: list[dict[str, str]],
+    strategy: str,
+) -> tuple[bool, bool, bool, list[str], dict[str, Any]]:
+    """Parse, normalize, guardrail-check, and Pydantic-validate an LLM response inside recovery.
+
+    Returns (is_valid, has_hard_error, schema_ok, violations, repaired_dict).
+    """
+    if getattr(llm_resp, "parse_error", None):
+        snippet = (getattr(llm_resp, "raw_text", "") or "")[:240]
+        viols = [
+            f"Malformed JSON output from LLM: {llm_resp.parse_error}. Raw snippet: {snippet}"
+        ]
+        draft = _build_safe_fallback_plan(
+            case_ctx=case_ctx,
+            canonical_metrics=canonical_metrics if strategy.upper() == "B" else [],
+            baseline_refs=baseline_refs if strategy.upper() == "B" else [],
+            failure_reasons=viols,
+        )
+        return False, True, False, viols, draft
+
+    candidate, shape_errors = _normalize_candidate_shape(llm_resp.parsed_json, case_id)
+    if strategy.upper() == "B":
+        candidate["decision_metrics_json"] = _merge_canonical_decision_metrics(
+            candidate.get("decision_metrics_json", []), canonical_metrics
+        )
+        candidate["evidence_refs_json"] = _merge_evidence_refs(
+            candidate.get("evidence_refs_json", []), baseline_refs
+        )
+
+    is_valid, violations, repaired = validate_and_repair_output(
+        case_ctx, det_summary, candidate
+    )
+    if shape_errors:
+        violations = shape_errors + violations
+        is_valid = False
+
+    schema_ok = True
+    try:
+        CampaignPlanRow.model_validate(repaired)
+    except (ValidationError, ValueError, TypeError) as exc:
+        violations.append(f"Schema validation error: {exc}")
+        is_valid = False
+        schema_ok = False
+
+    return is_valid, bool(shape_errors), schema_ok, violations, repaired
+
+
 def run_case(
     request_row: dict[str, Any],
     strategy: str = "B",
@@ -189,84 +310,104 @@ def run_case(
         deterministic_allocation_plan=det_alloc_plan,
     )
 
-    llm_resp = generate_json_with_fallback(
-        primary_model=config.GEMINI_TEXT_MODEL,
-        contents=user_msg,
-        system_instruction=sys_msg,
-        fallback_models=fallback_models,
-        temperature=0.1,
-        usage_tracker=case_tracker,
-        gemini_client=client,
-    )
-    fallback_events.extend(llm_resp.fallback_events)
-    model_used = f"{llm_resp.provider}/{llm_resp.model}"
-
-    candidate = _normalize_candidate_shape(llm_resp.parsed_json, case_id)
-    if strategy.upper() == "B":
-        candidate["decision_metrics_json"] = _merge_canonical_decision_metrics(
-            candidate.get("decision_metrics_json", []), canonical_metrics
-        )
-        candidate["evidence_refs_json"] = _merge_evidence_refs(
-            candidate.get("evidence_refs_json", []), baseline_refs
-        )
-
     repair_attempts: list[dict[str, Any]] = []
-
-    is_valid, violations, repaired = validate_and_repair_output(
-        case_ctx, det_summary, candidate
+    model_used = "deterministic/safe-fallback"
+    is_valid = False
+    has_hard_error = True
+    schema_ok = False
+    violations: list[str] = []
+    repaired: dict[str, Any] = _build_safe_fallback_plan(
+        case_ctx=case_ctx,
+        canonical_metrics=canonical_metrics if strategy.upper() == "B" else [],
+        baseline_refs=baseline_refs if strategy.upper() == "B" else [],
+        failure_reasons=["Synthesis not yet executed."],
     )
-    try:
-        CampaignPlanRow.model_validate(repaired)
-    except ValidationError as exc:
-        violations.append(f"Schema validation error: {exc}")
-        is_valid = False
 
-    # Up to 2 targeted LLM self-repair retries when violations or schema errors occur
-    for attempt_idx in range(1, 3):
+    # Attempt 0 = initial synthesis; Attempts 1..2 = targeted self-repair retries
+    for attempt_idx in range(0, 3):
+        if attempt_idx == 0:
+            call_sys, call_user = sys_msg, user_msg
+        else:
+            if is_valid:
+                break
+            repair_attempts.append({"attempt": attempt_idx, "violations": list(violations)})
+            call_sys, call_user = build_repair_prompt(
+                request_row=case_ctx["request"],
+                deterministic_summary=det_summary,
+                original_output=repaired,
+                violations=violations,
+                deterministic_allocation_plan=det_alloc_plan,
+            )
+
+        try:
+            llm_resp = generate_json_with_fallback(
+                primary_model=config.GEMINI_TEXT_MODEL,
+                contents=call_user,
+                system_instruction=call_sys,
+                fallback_models=fallback_models,
+                temperature=0.1,
+                usage_tracker=case_tracker,
+                gemini_client=client,
+                response_schema=CampaignPlanRow,
+                allow_invalid_json=True,
+            )
+            fallback_events.extend(llm_resp.fallback_events)
+            model_used = f"{llm_resp.provider}/{llm_resp.model}"
+            is_valid, has_hard_error, schema_ok, violations, repaired = _evaluate_llm_candidate(
+                llm_resp=llm_resp,
+                case_id=case_id,
+                case_ctx=case_ctx,
+                det_summary=det_summary,
+                canonical_metrics=canonical_metrics,
+                baseline_refs=baseline_refs,
+                strategy=strategy,
+            )
+        except Exception as exc:
+            err_msg = f"LLM invocation error on attempt {attempt_idx}: {type(exc).__name__}: {exc}"
+            is_valid = False
+            has_hard_error = True
+            schema_ok = False
+            violations = [err_msg]
+            repaired = _build_safe_fallback_plan(
+                case_ctx=case_ctx,
+                canonical_metrics=canonical_metrics if strategy.upper() == "B" else [],
+                baseline_refs=baseline_refs if strategy.upper() == "B" else [],
+                failure_reasons=violations,
+            )
+
         if is_valid:
             break
-        repair_attempts.append({"attempt": attempt_idx, "violations": list(violations)})
-        rep_sys, rep_user = build_repair_prompt(
-            request_row=case_ctx["request"],
-            deterministic_summary=det_summary,
-            original_output=repaired,
-            violations=violations,
-            deterministic_allocation_plan=det_alloc_plan,
-        )
-        rep_resp = generate_json_with_fallback(
-            primary_model=config.GEMINI_TEXT_MODEL,
-            contents=rep_user,
-            system_instruction=rep_sys,
-            fallback_models=fallback_models,
-            temperature=0.1,
-            usage_tracker=case_tracker,
-            gemini_client=client,
-        )
-        fallback_events.extend(rep_resp.fallback_events)
-        model_used = f"{rep_resp.provider}/{rep_resp.model}"
 
-        candidate = _normalize_candidate_shape(rep_resp.parsed_json, case_id)
-        if strategy.upper() == "B":
-            candidate["decision_metrics_json"] = _merge_canonical_decision_metrics(
-                candidate.get("decision_metrics_json", []), canonical_metrics
-            )
-            candidate["evidence_refs_json"] = _merge_evidence_refs(
-                candidate.get("evidence_refs_json", []), baseline_refs
-            )
-        is_valid, violations, repaired = validate_and_repair_output(
-            case_ctx, det_summary, candidate
+    # Safe per-campaign fallback if parsing, API calls, or nested Pydantic validation still failed
+    safe_fallback_used = False
+    if has_hard_error or not schema_ok:
+        safe_fallback_used = True
+        repaired = _build_safe_fallback_plan(
+            case_ctx=case_ctx,
+            canonical_metrics=canonical_metrics if strategy.upper() == "B" else [],
+            baseline_refs=baseline_refs if strategy.upper() == "B" else [],
+            failure_reasons=violations,
         )
-        try:
-            CampaignPlanRow.model_validate(repaired)
-        except ValidationError as exc:
-            violations.append(f"Schema validation error: {exc}")
-            is_valid = False
 
-    # Deterministic guardrail output is always enforced as final fallback
+    # Deterministic guardrail output is always enforced as final check
     _, final_violations, final_repaired = validate_and_repair_output(
         case_ctx, det_summary, repaired
     )
-    plan_row = CampaignPlanRow.model_validate(final_repaired)
+    try:
+        plan_row = CampaignPlanRow.model_validate(final_repaired)
+    except (ValidationError, ValueError, TypeError) as exc:
+        safe_fallback_used = True
+        fallback_plan = _build_safe_fallback_plan(
+            case_ctx=case_ctx,
+            canonical_metrics=[],
+            baseline_refs=baseline_refs,
+            failure_reasons=violations + [f"Final schema validation error: {exc}"],
+        )
+        _, final_violations, final_repaired = validate_and_repair_output(
+            case_ctx, det_summary, fallback_plan
+        )
+        plan_row = CampaignPlanRow.model_validate(final_repaired)
+
     csv_row = plan_row.to_csv_row()
     validated_output = {
         "case_id": plan_row.case_id,
@@ -291,6 +432,7 @@ def run_case(
         "strategy": strategy,
         "model_used": model_used,
         "fallback_events": fallback_events,
+        "safe_fallback_used": safe_fallback_used,
         "media_paths_used": sorted(media_cache.keys()),
         "cutoff_exclusions": {
             k: len(v) for k, v in case_ctx.get("cutoff_exclusions", {}).items()
@@ -312,5 +454,6 @@ def run_case(
         "trace_path": str(trace_path),
         "model_used": model_used,
         "fallback_events": fallback_events,
+        "safe_fallback_used": safe_fallback_used,
         "usage": case_usage,
     }

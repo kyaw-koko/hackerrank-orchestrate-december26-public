@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import re
+from fractions import Fraction
 from typing import Any, Optional
 
 
@@ -14,16 +15,21 @@ def _to_float(val: Any) -> Optional[float]:
     return float(val)
 
 
-def _check_operator(value: float, operator: str, limit: float) -> Optional[bool]:
+def _check_operator(
+    value: float | Fraction, operator: str, limit: float | Fraction
+) -> Optional[bool]:
     """Evaluate secondary metric limit check."""
-    if operator == "<=":
+    op = (operator or "").strip()
+    if op == "<=":
         return value <= limit
-    if operator == "<":
+    if op == "<":
         return value < limit
-    if operator == ">=":
+    if op == ">=":
         return value >= limit
-    if operator == ">":
+    if op == ">":
         return value > limit
+    if op in ("=", "=="):
+        return value == limit
     return None
 
 
@@ -188,11 +194,12 @@ def compute_deterministic_metrics(case_ctx: dict[str, Any]) -> dict[str, Any]:
             sec_num = sum(int(r["numerator"]) for r in settled_sec)
             sec_den = sum(int(r["denominator"]) for r in settled_sec)
             if sec_den > 0:
-                secondary_value_pct = round((sec_num / sec_den) * 100.0, 2)
+                exact_pct = Fraction(sec_num * 100, sec_den)
+                secondary_value_pct = round(float(exact_pct), 2)
                 secondary_status = "confirmed"
                 if secondary_limit_pct is not None:
                     meets_limit = _check_operator(
-                        secondary_value_pct, secondary_operator, secondary_limit_pct
+                        exact_pct, secondary_operator, Fraction(str(secondary_limit_pct))
                     )
             else:
                 secondary_status = "unavailable"
@@ -532,6 +539,54 @@ def _detect_rationale_allocation_mismatch(
     return None
 
 
+def _aggregate_allocations_by_pair_and_scope(
+    raw_allocs: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, float], list[str]]:
+    """Group and sum allocations by (scope_id, ad_variant_id) and scope_id before cap checks."""
+    violations: list[str] = []
+    pair_entries: dict[tuple[str, str], dict[str, Any]] = {}
+    pair_counts: dict[tuple[str, str], int] = {}
+
+    for alloc in raw_allocs:
+        if not isinstance(alloc, dict):
+            violations.append("Removed non-object entry from allocations_json.")
+            continue
+        ad_id = str(alloc.get("ad_variant_id") or "")
+        scope_obj = alloc.get("scope") if isinstance(alloc.get("scope"), dict) else {}
+        scope_id = str(scope_obj.get("scope_id") or "")
+        raw_amt = float(alloc.get("allocation_usd") or 0.0)
+        if raw_amt < 0:
+            violations.append(
+                f"Clamped negative allocation_usd {raw_amt} for ({scope_id}, {ad_id}) to 0.0."
+            )
+            raw_amt = 0.0
+
+        key = (scope_id, ad_id)
+        pair_counts[key] = pair_counts.get(key, 0) + 1
+        if key not in pair_entries:
+            merged_entry = copy.deepcopy(alloc)
+            merged_entry["ad_variant_id"] = ad_id
+            merged_entry["scope"] = {"scope_id": scope_id}
+            merged_entry["allocation_usd"] = round(raw_amt, 2)
+            pair_entries[key] = merged_entry
+        else:
+            pair_entries[key]["allocation_usd"] = round(
+                float(pair_entries[key]["allocation_usd"]) + raw_amt, 2
+            )
+
+    scope_totals: dict[str, float] = {}
+    for (scope_id, ad_id), entry in pair_entries.items():
+        cnt = pair_counts[(scope_id, ad_id)]
+        pair_total = float(entry["allocation_usd"])
+        if cnt > 1:
+            violations.append(
+                f"Aggregated {cnt} duplicate allocation entries for ({scope_id}, {ad_id}) totaling {pair_total}."
+            )
+        scope_totals[scope_id] = round(scope_totals.get(scope_id, 0.0) + pair_total, 2)
+
+    return list(pair_entries.values()), scope_totals, violations
+
+
 def validate_and_repair_output(
     case_ctx: dict[str, Any],
     deterministic_summary: dict[str, Any],
@@ -553,15 +608,28 @@ def validate_and_repair_output(
     }
 
     raw_allocs = repaired.get("allocations_json") or []
+    grouped_allocs, scope_requested_totals, agg_violations = _aggregate_allocations_by_pair_and_scope(
+        raw_allocs
+    )
+    violations.extend(agg_violations)
+
+    for sid, req_total in scope_requested_totals.items():
+        s_cap = remaining_scope_cap.get(sid)
+        if s_cap is not None and req_total > float(s_cap) + 1e-9:
+            violations.append(
+                f"Scope total allocation {req_total} for {sid} exceeds scope.max_spend_usd {s_cap}."
+            )
+
     cleaned_allocs: list[dict[str, Any]] = []
     removed_ads: set[str] = set()
     running_total = 0.0
 
-    for alloc in raw_allocs:
+    for alloc in grouped_allocs:
         ad_id = str(alloc.get("ad_variant_id") or "")
         scope_obj = alloc.get("scope") or {}
         scope_id = str(scope_obj.get("scope_id") or "")
         amt = float(alloc.get("allocation_usd") or 0.0)
+        orig_amt = amt
         pair_key = f"{scope_id}::{ad_id}"
         pair = pairs.get(pair_key)
         scope = scopes_by_id.get(scope_id)
@@ -585,8 +653,11 @@ def validate_and_repair_output(
                 removed_ads.add(ad_id)
             continue
 
-        # Trigger 3a: Secondary SLA limit protection
-        if pair.get("meets_secondary_limit") is False:
+        # Trigger 3a: Strict secondary SLA limit protection (reject failing or unverified SLA)
+        has_sec_rule = bool(pair.get("secondary_metric")) or (
+            pair.get("secondary_limit_pct") is not None
+        )
+        if has_sec_rule and pair.get("meets_secondary_limit") is not True:
             violations.append(
                 f"Removed allocation for ({scope_id}, {ad_id}): fails secondary metric limit."
             )
@@ -622,7 +693,7 @@ def validate_and_repair_output(
 
         amt = round(amt, 2)
         if amt <= 0:
-            if float(alloc.get("allocation_usd") or 0.0) > 0:
+            if orig_amt > 0:
                 violations.append(
                     f"Removed zeroed allocation for ({scope_id}, {ad_id})."
                 )
@@ -638,6 +709,12 @@ def validate_and_repair_output(
             )
             amt = max(0.0, remaining_budget)
         if amt <= 0:
+            if orig_amt > 0:
+                violations.append(
+                    f"Removed allocation for ({scope_id}, {ad_id}): budget_usd exhausted."
+                )
+                if ad_id:
+                    removed_ads.add(ad_id)
             continue
 
         running_total = round(running_total + amt, 2)
@@ -659,7 +736,7 @@ def validate_and_repair_output(
         )
     repaired["unallocated_budget_usd"] = expected_unallocated
 
-    # Trigger 4c: Pending metrics must preserve value: null, status: "pending", meets_limit: null
+    # Trigger 4c: Pending metrics must preserve null/pending, and confirmed secondary SLAs must match
     raw_metrics = repaired.get("decision_metrics_json") or []
     for item in raw_metrics:
         ad_id = str(item.get("ad_variant_id") or "")
@@ -691,6 +768,25 @@ def validate_and_repair_output(
                 sec["status"] = "pending"
                 sec["value"] = None
                 sec["meets_limit"] = None
+        elif (
+            pair.get("secondary_status") == "confirmed"
+            and pair.get("meets_secondary_limit") is not None
+            and isinstance(item.get("secondary"), dict)
+        ):
+            sec = item["secondary"]
+            if (
+                sec.get("status") != "confirmed"
+                or sec.get("meets_limit") != pair["meets_secondary_limit"]
+            ):
+                violations.append(
+                    f"Repaired confirmed secondary SLA status/meets_limit for ({scope_id}, {ad_id})."
+                )
+                sec["status"] = "confirmed"
+                sec["value"] = pair["secondary_value_pct"]
+                sec["operator"] = pair["secondary_operator"]
+                if pair.get("secondary_limit_pct") is not None:
+                    sec["limit"] = pair["secondary_limit_pct"]
+                sec["meets_limit"] = pair["meets_secondary_limit"]
 
     # Trigger 5: Rationale-vs-allocation consistency check
     funded_ads = {str(a.get("ad_variant_id") or "") for a in cleaned_allocs}

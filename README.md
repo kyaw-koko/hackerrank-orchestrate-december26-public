@@ -89,6 +89,14 @@ Post-competition, the LLM transport layer was refactored into [`code/llm_client.
 - **First-Class JSON Checkpointing & `--resume`**: Every completed case is atomically persisted under `code/traces/<case_id>.json`; passing `--resume` validates existing checkpoints against Pydantic schemas and deterministic guardrails, resuming interrupted batches with zero duplicate API calls.
 - **Self-Contained `examples/` Demo Dataset**: Added 3 synthetic client campaigns (`BrewFlow`, `HomeSafe`, `PulseDocs`) with all 8 SQLite databases, briefs, and generated creative assets so anyone can clone and run the full pipeline without private contest data.
 
+### Post-Competition v2 Hardening (Addressing Official Judge Review)
+
+Following the official HackerRank Orchestrate evaluation (`69.0 / 100`, Rank `#654 / 4,448`, Code Zip `19.5 / 30`), every technical gap identified in the judge review was resolved directly in production code:
+- **Duplicate Placement Aggregation & Exact Secondary SLA Enforcement (`code/metrics_and_guardrails.py`)**: `validate_and_repair_output` now groups and sums `allocations_json` by `(scope_id, ad_variant_id)` and `scope_id` before evaluating `ad_limits` or shared `scope.max_spend_usd`, eliminating multi-entry cap bypasses; `compute_deterministic_metrics` evaluates secondary SLA limits with exact `Fraction` ratios (preventing rounding-induced SLA slips) and blocks/repairs every non-passing or unverified secondary placement.
+- **Authoritative Snapshot & Approval Resolution (`code/data_tools.py`)**: Superseded provisional/pending report snapshots and historical `ad_limits` rows are replaced by authoritative settled reports and signed active placement approvals before KPI aggregation, booking forecasts, and cap enforcement.
+- **Model-Interface Schema & Crash-Proof Recovery (`code/llm_client.py`, `code/agent.py`)**: Gemini calls enforce `response_mime_type="application/json"` with `response_schema=CampaignPlanRow`; JSON parsing and nested Pydantic validation run inside the retry/repair loop, falling back deterministically to a schema-valid zero-allocation safe plan (`allocations_json: []`, `unallocated_budget_usd: budget_usd`) if recovery fails so one bad response never aborts a batch.
+- **Decoupled Independent Evaluation (`code/evaluation/main.py`)**: Removed runtime guardrail coupling, scored missing/empty predictions explicitly as `FAIL`, and independently verified that cited `evidence_refs_json` support stated comparisons (engagement comparability) and creative recommendations (preserved approved attributes).
+
 ---
 
 ## Repository Structure
